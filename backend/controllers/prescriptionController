@@ -1,0 +1,337 @@
+const { v4: uuidv4 } = require('uuid');
+const { db } = require('../config/database');
+const blockchain = require('../utils/blockchain');
+const { generateQRCode, generateQRCodeDataURL } = require('../utils/qrcode');
+
+// Create new prescription
+const createPrescription = async (req, res) => {
+  try {
+    const { patientName, patientAge, patientPhone, medicines, validityDays, usageLimit, notes } = req.body;
+
+    // Validate input
+    if (!patientName || !patientAge || !patientPhone || !medicines || !validityDays || !usageLimit) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'All required fields must be provided' 
+      });
+    }
+
+    // Get doctor details
+    db.get(
+      'SELECT name FROM users WHERE id = ? AND type = "doctor"',
+      [req.userId],
+      async (err, doctor) => {
+        if (err || !doctor) {
+          return res.status(404).json({ 
+            success: false, 
+            message: 'Doctor not found' 
+          });
+        }
+
+        const prescriptionId = uuidv4();
+        const qrCode = `PRX${Date.now()}${Math.random().toString(36).substr(2, 9).toUpperCase()}`;
+        const now = Date.now();
+        const expiresAt = now + (validityDays * 24 * 60 * 60 * 1000);
+
+        // Prepare prescription data for blockchain
+        const prescriptionData = {
+          id: prescriptionId,
+          qrCode,
+          doctorId: req.userId,
+          doctorName: doctor.name,
+          patientName,
+          patientAge,
+          patientPhone,
+          medicines: JSON.stringify(medicines),
+          validityDays,
+          usageLimit,
+          notes: notes || '',
+          createdAt: now,
+          expiresAt
+        };
+
+        // Add to blockchain
+        const blockHash = blockchain.addPrescriptionToBlockchain(prescriptionData);
+
+        // Generate QR code
+        const qrCodePath = await generateQRCode(prescriptionId, qrCode);
+        const qrCodeDataURL = await generateQRCodeDataURL(qrCode);
+
+        // Save to database
+        db.run(
+          `INSERT INTO prescriptions 
+           (id, qr_code, doctor_id, doctor_name, patient_name, patient_age, patient_phone, 
+            medicines, validity_days, usage_limit, remaining_uses, notes, status, block_hash, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+          [
+            prescriptionId,
+            qrCode,
+            req.userId,
+            doctor.name,
+            patientName,
+            patientAge,
+            patientPhone,
+            JSON.stringify(medicines),
+            validityDays,
+            usageLimit,
+            usageLimit,
+            notes || '',
+            blockHash,
+            now,
+            expiresAt
+          ],
+          function(err) {
+            if (err) {
+              console.error('Database error:', err);
+              return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to create prescription' 
+              });
+            }
+
+            res.status(201).json({
+              success: true,
+              message: 'Prescription created successfully',
+              data: {
+                id: prescriptionId,
+                qrCode,
+                qrCodePath,
+                qrCodeDataURL,
+                patientName,
+                patientAge,
+                medicines,
+                validityDays,
+                usageLimit,
+                expiresAt: new Date(expiresAt).toISOString(),
+                blockHash
+              }
+            });
+          }
+        );
+      }
+    );
+  } catch (error) {
+    console.error('Create prescription error:', error);
+    res.status(500).json({ 
+      success: false, 
+      message: 'Server error' 
+    });
+  }
+};
+
+// Get doctor's prescriptions
+const getDoctorPrescriptions = (req, res) => {
+  db.all(
+    'SELECT * FROM prescriptions WHERE doctor_id = ? ORDER BY created_at DESC',
+    [req.userId],
+    (err, prescriptions) => {
+      if (err) {
+        return res.status(500).json({ 
+          success: false, 
+          message: 'Database error' 
+        });
+      }
+
+      const parsedPrescriptions = prescriptions.map(p => ({
+        ...p,
+        medicines: JSON.parse(p.medicines),
+        createdAt: new Date(p.created_at).toISOString(),
+        expiresAt: new Date(p.expires_at).toISOString()
+      }));
+
+      res.json({
+        success: true,
+        data: parsedPrescriptions
+      });
+    }
+  );
+};
+
+// Scan and validate prescription (for pharmacy)
+const scanPrescription = (req, res) => {
+  const { qrCode } = req.params;
+
+  db.get(
+    'SELECT * FROM prescriptions WHERE qr_code = ?',
+    [qrCode],
+    (err, prescription) => {
+      if (err) {
+        return res.status(500).json({ 
+          success: false, 
+          message: 'Database error' 
+        });
+      }
+
+      if (!prescription) {
+        return res.status(404).json({ 
+          success: false, 
+          message: 'Prescription not found' 
+        });
+      }
+
+      const now = Date.now();
+
+      if (now > prescription.expires_at) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'This prescription has expired',
+          data: {
+            ...prescription,
+            medicines: JSON.parse(prescription.medicines),
+            expiresAt: new Date(prescription.expires_at).toISOString()
+          }
+        });
+      }
+
+      if (prescription.remaining_uses <= 0) {
+        return res.status(400).json({ 
+          success: false, 
+          message: 'This prescription has no remaining uses',
+          data: {
+            ...prescription,
+            medicines: JSON.parse(prescription.medicines)
+          }
+        });
+      }
+
+      res.json({
+        success: true,
+        message: 'Prescription is valid',
+        data: {
+          ...prescription,
+          medicines: JSON.parse(prescription.medicines),
+          createdAt: new Date(prescription.created_at).toISOString(),
+          expiresAt: new Date(prescription.expires_at).toISOString()
+        }
+      });
+    }
+  );
+};
+
+// Dispense prescription (pharmacy uses prescription)
+const dispensePrescription = (req, res) => {
+  const { qrCode } = req.params;
+
+  db.get(
+    'SELECT name FROM users WHERE id = ? AND type = "pharmacy"',
+    [req.userId],
+    (err, pharmacy) => {
+      if (err || !pharmacy) {
+        return res.status(404).json({ 
+          success: false, 
+          message: 'Pharmacy not found' 
+        });
+      }
+
+      db.get(
+        'SELECT * FROM prescriptions WHERE qr_code = ?',
+        [qrCode],
+        (err, prescription) => {
+          if (err) {
+            return res.status(500).json({ 
+              success: false, 
+              message: 'Database error' 
+            });
+          }
+
+          if (!prescription) {
+            return res.status(404).json({ 
+              success: false, 
+              message: 'Prescription not found' 
+            });
+          }
+
+          const now = Date.now();
+
+          if (now > prescription.expires_at) {
+            return res.status(400).json({ 
+              success: false, 
+              message: 'Prescription has expired' 
+            });
+          }
+
+          if (prescription.remaining_uses <= 0) {
+            return res.status(400).json({ 
+              success: false, 
+              message: 'No remaining uses' 
+            });
+          }
+
+          const newRemainingUses = prescription.remaining_uses - 1;
+          const newStatus = newRemainingUses === 0 ? 'exhausted' : 'active';
+
+          db.run(
+            'UPDATE prescriptions SET remaining_uses = ?, status = ? WHERE id = ?',
+            [newRemainingUses, newStatus, prescription.id],
+            function(err) {
+              if (err) {
+                return res.status(500).json({ 
+                  success: false, 
+                  message: 'Failed to update prescription' 
+                });
+              }
+
+              const usageId = uuidv4();
+              db.run(
+                'INSERT INTO prescription_usage (id, prescription_id, pharmacy_id, pharmacy_name, dispensed_at) VALUES (?, ?, ?, ?, ?)',
+                [usageId, prescription.id, req.userId, pharmacy.name, now],
+                (err) => {
+                  if (err) {
+                    console.error('Failed to record usage history:', err);
+                  }
+
+                  res.json({
+                    success: true,
+                    message: 'Prescription dispensed successfully',
+                    data: {
+                      prescriptionId: prescription.id,
+                      remainingUses: newRemainingUses,
+                      status: newStatus,
+                      dispensedAt: new Date(now).toISOString()
+                    }
+                  });
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+};
+
+// Get prescription usage history
+const getPrescriptionHistory = (req, res) => {
+  const { prescriptionId } = req.params;
+
+  db.all(
+    'SELECT * FROM prescription_usage WHERE prescription_id = ? ORDER BY dispensed_at DESC',
+    [prescriptionId],
+    (err, history) => {
+      if (err) {
+        return res.status(500).json({ 
+          success: false, 
+          message: 'Database error' 
+        });
+      }
+
+      const parsedHistory = history.map(h => ({
+        ...h,
+        dispensedAt: new Date(h.dispensed_at).toISOString()
+      }));
+
+      res.json({
+        success: true,
+        data: parsedHistory
+      });
+    }
+  );
+};
+
+module.exports = {
+  createPrescription,
+  getDoctorPrescriptions,
+  scanPrescription,
+  dispensePrescription,
+  getPrescriptionHistory
+};

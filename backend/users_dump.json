@@ -1,0 +1,26 @@
+[
+  {
+    "id": "9d675033-0b33-466e-95ad-97602c696e7f",
+    "name": "Dr. API Test",
+    "email": "dr.api@test.com",
+    "type": "doctor",
+    "license_id": "API-LIC-001",
+    "status": "rejected"
+  },
+  {
+    "id": "933813aa-db71-4205-938a-fe02676d91f0",
+    "name": "john",
+    "email": "john@gmail.com",
+    "type": "pharmacy",
+    "license_id": "12345677",
+    "status": "verified"
+  },
+  {
+    "id": "0a21fb2d-dee3-40e4-b7a1-eedc01b10126",
+    "name": "shiyara",
+    "email": "shiya@gmail.com",
+    "type": "pharmacy",
+    "license_id": "122345",
+    "status": "verified"
+  }
+]
